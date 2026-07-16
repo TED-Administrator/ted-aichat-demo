@@ -386,17 +386,24 @@ export default function Home() {
             Powered by llama.cpp + Gemma
           </p>
         </div>
-        {/* モデル表示（ハンズオンページに応じて自動切替・手動操作不可） */}
+        {/* モデル選択（ハンズオンパネルを閉じている時のみ手動切替可。開いている間はページに応じて自動切替） */}
         <div className="flex items-center gap-1 rounded-xl border border-gray-200 dark:border-zinc-600 p-0.5">
           {([1, 2] as const).map((n) => (
-            <div
+            <button
               key={n}
-              title={modelInfos[n].model ?? `ポート ${n === 1 ? 8080 : 8081}`}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium ${
+              type="button"
+              disabled={panelOpen}
+              onClick={() => switchModel(n)}
+              title={
+                panelOpen
+                  ? (modelInfos[n].model ?? `ポート ${n === 1 ? 8080 : 8081}`)
+                  : `${modelInfos[n].model ?? `ポート ${n === 1 ? 8080 : 8081}`}（クリックで切替）`
+              }
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-colors ${
                 selectedModel === n
                   ? 'bg-indigo-500 text-white'
-                  : 'text-gray-500 dark:text-zinc-400'
-              }`}
+                  : `text-gray-500 dark:text-zinc-400 ${panelOpen ? '' : 'hover:bg-gray-100 dark:hover:bg-zinc-700'}`
+              } ${panelOpen ? 'cursor-default' : 'cursor-pointer'}`}
             >
               <span
                 className={`w-1.5 h-1.5 rounded-full flex-none ${
@@ -404,7 +411,7 @@ export default function Home() {
                 }`}
               />
               {shortModelName(modelInfos[n], n)}
-            </div>
+            </button>
           ))}
         </div>
 

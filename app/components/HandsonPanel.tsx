@@ -64,11 +64,12 @@ export default function HandsonPanel({ isOpen, isFull, onSetFull, onUsePrompt, o
     })
   }
 
-  // マウント時に初期ページをページ親へ通知し、モデルを正しく同期する
+  // パネルが開いている（ハンズオン中）ときだけ現在ページを親へ通知し、モデルを同期する。
+  // 閉じている（ハンズオンでない）ときは親側の手動選択・復元済み選択を上書きしない。
   useEffect(() => {
-    onPageChange?.(currentPage)
+    if (isOpen) onPageChange?.(currentPage)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [isOpen])
 
   // 画面幅・フォントサイズの変化に追従し、タブのフルラベルが入り切らなければ番号表示へ切り替える。
   // タブ領域は overflow-hidden（横スクロールバーを出さない）。溢れる手前で番号化して見切れも防ぐ。
