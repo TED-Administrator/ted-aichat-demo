@@ -1,6 +1,7 @@
-import { NextRequest } from 'next/server'
+import { NextRequest, after } from 'next/server'
 import { TOOLS } from '@/lib/tools'
 import { executeTool } from '@/lib/execute-tool'
+import { recordAndClassify } from '@/lib/analytics/record'
 
 const LLAMA_URLS: Record<number, string> = {
   1: process.env.LLAMA_API_URL ?? 'http://localhost:8080',
@@ -8,6 +9,27 @@ const LLAMA_URLS: Record<number, string> = {
 }
 const MODEL = process.env.LLAMA_MODEL ?? 'gemma4'
 const MAX_ITERATIONS = Number(process.env.TOOL_MAX_ITERATIONS ?? 5)
+
+// 受講者を「ログインユーザー」の代わりに識別するための擬似セッションID。
+// 認証は行わず、ブラウザに保存されるこのCookieの値をそのまま利用状況分析のキーにする。
+const SESSION_COOKIE = 'handson_sid'
+
+// このリクエストの擬似セッションIDを取得(無ければ新規発行)する。
+// 新規発行時は呼び出し側でレスポンスに Set-Cookie ヘッダを付与すること。
+function getOrCreateSessionId(request: NextRequest): { sid: string; setCookieHeader?: string } {
+  const existing = request.cookies.get(SESSION_COOKIE)?.value
+  if (existing) return { sid: existing }
+  const sid = crypto.randomUUID()
+  return { sid, setCookieHeader: `${SESSION_COOKIE}=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800` }
+}
+
+// messages配列の中から直近のユーザー発話(分類対象のプロンプト)を取り出す。
+function lastUserMessageContent(messages: { role: string; content: string }[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === 'user') return messages[i].content ?? ''
+  }
+  return ''
+}
 
 // ツール経路でモデルに渡す誘導用システムプロンプト
 const TOOL_SYSTEM_PROMPT =
@@ -17,6 +39,8 @@ export async function POST(request: NextRequest) {
   const { messages, thinking, webSearch, modelIndex } = await request.json()
   const n = modelIndex === 2 ? 2 : 1
   const LLAMA_URL = LLAMA_URLS[n]
+  const { sid, setCookieHeader } = getOrCreateSessionId(request)
+  const promptText = lastUserMessageContent(messages)
 
   // Web検索（tool calling）が無効な場合は従来どおりの単純プロキシ（ツールなし）。
   // ハンズオン5ページ目以外（1〜4ページ目）や通常チャットはこちらを通る。
@@ -36,7 +60,12 @@ export async function POST(request: NextRequest) {
       upstream = await fetch(`${LLAMA_URL}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: MODEL, messages: allMessages, stream: true }),
+        body: JSON.stringify({
+          model: MODEL,
+          messages: allMessages,
+          stream: true,
+          stream_options: { include_usage: true },
+        }),
       })
     } catch {
       return Response.json(
@@ -48,13 +77,32 @@ export async function POST(request: NextRequest) {
       const text = await upstream.text()
       return Response.json({ error: text }, { status: upstream.status })
     }
-    return new Response(upstream.body, {
-      headers: {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        'X-Accel-Buffering': 'no',
-      },
+
+    // 利用状況分析のため、クライアントへ流すストリームとは別にもう1本複製(tee)して
+    // 応答全文とトークン使用量を回収する。tee は同期的な複製で消費順に影響しないため、
+    // クライアント側のストリーミング体感は変わらない。
+    const [toClient, toSniff] = upstream.body!.tee()
+    const startedAt = Date.now()
+    after(async () => {
+      const { text, usage } = await drainAssistantStream(toSniff)
+      await recordAndClassify({
+        sessionId: sid,
+        llamaUrl: LLAMA_URL,
+        model: MODEL,
+        promptText,
+        responseText: text,
+        latencyMs: Date.now() - startedAt,
+        usage,
+      })
     })
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'X-Accel-Buffering': 'no',
+    }
+    if (setCookieHeader) headers['Set-Cookie'] = setCookieHeader
+    return new Response(toClient, { headers })
   }
 
   // Web検索ON（ハンズオン5ページ目）: tool calling のエージェントループを実行する自前SSEストリーム。
@@ -62,6 +110,13 @@ export async function POST(request: NextRequest) {
     { role: 'system', content: TOOL_SYSTEM_PROMPT },
     ...messages,
   ]
+
+  // このラウンド内で確定した最終回答・エラー状態を after() から参照するためのクロージャ経由の受け皿。
+  const collected: { text: string; status: 'success' | 'error'; errorMessage?: string } = {
+    text: '',
+    status: 'success',
+  }
+  const startedAt = Date.now()
 
   const stream = new ReadableStream({
     async start(controller) {
@@ -77,6 +132,7 @@ export async function POST(request: NextRequest) {
 
           // ツール不要 → 最終回答は既にクライアントへストリーム済み
           if (toolCalls.length === 0) {
+            collected.text = content
             send('[DONE]')
             controller.close()
             return
@@ -114,6 +170,7 @@ export async function POST(request: NextRequest) {
 
         // 反復上限に到達 → ツールなしで最終回答を強制（必ず終了する）
         const { content } = await streamRound(convo, false, send, LLAMA_URL)
+        collected.text = content
         if (!content.trim()) {
           send({ choices: [{ delta: { content: '（情報を十分に取得できませんでした。質問を変えてお試しください。）' } }] })
         }
@@ -121,6 +178,8 @@ export async function POST(request: NextRequest) {
         controller.close()
       } catch (e) {
         const msg = e instanceof Error ? e.message : 'エラーが発生しました'
+        collected.status = 'error'
+        collected.errorMessage = msg
         send({ error: msg })
         send('[DONE]')
         controller.close()
@@ -128,13 +187,26 @@ export async function POST(request: NextRequest) {
     },
   })
 
-  return new Response(stream, {
-    headers: {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
-      'X-Accel-Buffering': 'no',
-    },
-  })
+  after(() =>
+    recordAndClassify({
+      sessionId: sid,
+      llamaUrl: LLAMA_URL,
+      model: MODEL,
+      promptText,
+      responseText: collected.text || undefined,
+      latencyMs: Date.now() - startedAt,
+      status: collected.status,
+      errorMessage: collected.errorMessage,
+    })
+  )
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    'X-Accel-Buffering': 'no',
+  }
+  if (setCookieHeader) headers['Set-Cookie'] = setCookieHeader
+  return new Response(stream, { headers })
 }
 
 // ---------------------------------------------------------------------------
@@ -260,4 +332,46 @@ function parseArgs(raw: string): Record<string, unknown> {
 function makeSummary(result: string): string {
   const oneLine = result.replace(/\s+/g, ' ').trim()
   return oneLine.length > 200 ? oneLine.slice(0, 200) + '…' : oneLine
+}
+
+// 通常経路(tee)で複製したストリームを読み切り、assistantの応答全文とトークン使用量を回収する。
+// クライアントへの配信には使わない（利用状況分析専用）。
+async function drainAssistantStream(
+  stream: ReadableStream<Uint8Array>
+): Promise<{ text: string; usage?: { inputTokens?: number; outputTokens?: number } }> {
+  const reader = stream.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let text = ''
+  let usage: { inputTokens?: number; outputTokens?: number } | undefined
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const lines = buffer.split('\n')
+    buffer = lines.pop() ?? ''
+
+    for (const line of lines) {
+      if (!line.startsWith('data: ')) continue
+      const payload = line.slice(6).trim()
+      if (payload === '[DONE]') continue
+      let parsed: {
+        choices?: { delta?: { content?: string } }[]
+        usage?: { prompt_tokens?: number; completion_tokens?: number }
+      }
+      try {
+        parsed = JSON.parse(payload)
+      } catch {
+        continue
+      }
+      const delta = parsed.choices?.[0]?.delta?.content
+      if (delta) text += delta
+      if (parsed.usage) {
+        usage = { inputTokens: parsed.usage.prompt_tokens, outputTokens: parsed.usage.completion_tokens }
+      }
+    }
+  }
+
+  return { text, usage }
 }
