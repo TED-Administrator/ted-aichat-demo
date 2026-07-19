@@ -513,6 +513,18 @@ export default function Home() {
               <line x1="6" y1="20" x2="6" y2="14" />
             </svg>
           </Link>
+          {/* セキュリティ実験ラボへのリンク */}
+          <Link
+            href="/security-lab"
+            title="セキュリティ実験ラボ"
+            aria-label="セキュリティ実験ラボ"
+            className="w-9 h-9 flex items-center justify-center rounded-xl border border-gray-200 dark:border-zinc-600 text-gray-600 dark:text-zinc-300 hover:bg-gray-100 dark:hover:bg-zinc-700 transition-colors"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M12 2 4 5v6c0 5 3.5 8.5 8 11 4.5-2.5 8-6 8-11V5Z" />
+              <path d="M9.5 12 11 13.5 15 9.5" />
+            </svg>
+          </Link>
           {/* 受講者向けURL共有ページへのリンク */}
           <Link
             href="/presenter"
